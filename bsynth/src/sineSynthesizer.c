@@ -2,7 +2,8 @@
 #include <portaudio.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <math.h>
+#include <stdbool.h>
+#include <string.h>
 #include <pthread.h>
 
 #include "midiThread.h"
@@ -13,22 +14,12 @@
 #define MEM_SIZE 500000
 #define AUDIO_BUFFER_SIZE 128
 #define SAMPLE_RATE 48000
-#define MAX_VOICES 8 // Max polyphony
 
 float randomNumber()
 {
     return (float)rand() / (float)RAND_MAX;
 }
 
-
-// Simulated MIDI input (C Major chord)
-int midiNotes[] = {60, 64, 67}; // MIDI Notes: C4, E4, G4
-uint8_t velocity = 100;         // Fixed velocity
-
-float midiToHz(int midiNote)
-{
-    return 440.0f * powf(2.0f, (midiNote - 69) / 12.0f);
-}
 
 // Audio callback function for PortAudio
 static int audioCallback(const void *inputBuffer,
@@ -62,91 +53,80 @@ static int audioCallback(const void *inputBuffer,
     return paContinue;
 }
 
-int main()
+static int report_audio_error(const char *operation, PaError err)
 {
+    if (err == paNoError) {
+        return 0;
+    }
+    fprintf(stderr, "%s: %s\n", operation, Pa_GetErrorText(err));
+    return 1;
+}
 
-/*============================   Iintialize Leaf   =============================*/
+int main(void)
+{
     LEAF leaf;
     char mem[MEM_SIZE];
-
-    // Initialize LEAF
-    printf("Initializing LEAF...\n");
     LEAF_init(&leaf, SAMPLE_RATE, mem, MEM_SIZE, &randomNumber);
-    printf("Leaf initialized.\n");
-
-/*============================   Initialize Synth   =============================*/
-
-    printf("Initializing synth...\n");
     SineSynth *synth = synth_init(&leaf, SAMPLE_RATE);
-    printf("Synth initialized.\n");
+    if (synth == NULL) {
+        fprintf(stderr, "Could not allocate synth.\n");
+        return EXIT_FAILURE;
+    }
 
-/*============================   Initialize Midi Thread   =============================*/
+    int failed = 1;
+    MidiThreadData midi_data;
+    if (midi_init(&midi_data, synth) < 0) {
+        goto free_synth;
+    }
 
-    snd_seq_t *seq_handle = midi_init();
- 
+    if (report_audio_error("Initializing PortAudio", Pa_Initialize())) {
+        goto close_midi;
+    }
 
-    // Set up and start the MIDI thread.
-    MidiThreadData midiData;
-    midiData.seq_handle = seq_handle;
-    midiData.synth = synth;
+    PaStream *stream;
+    PaError err = Pa_OpenDefaultStream(&stream, 0, 1, paFloat32, SAMPLE_RATE,
+                                       AUDIO_BUFFER_SIZE, audioCallback, synth);
+    if (report_audio_error("Opening audio stream", err)) {
+        goto terminate_audio;
+    }
+
+    if (report_audio_error("Starting audio stream", Pa_StartStream(stream))) {
+        goto close_stream;
+    }
 
     pthread_t midi_thread;
-    if (pthread_create(&midi_thread, NULL, midi_thread_func, &midiData) != 0) {
-        fprintf(stderr, "Error creating MIDI thread.\n");
-        return 1;
-    }
-    printf("MIDI thread started.\n");
-
-/*============================   Handle Audio Stream   =============================*/
-
-    // Initialize PortAudio
-    printf("Initializing PortAudio...\n");
-    PaError err = Pa_Initialize();
-    if (err != paNoError)
-    {
-        fprintf(stderr, "PortAudio error: %s\n", Pa_GetErrorText(err));
-        return 1;
-    }
-
-    // Open audio stream
-    PaStream *stream;
-    err = Pa_OpenDefaultStream(&stream,
-                               0,                 // No input channels
-                               1,                 // 1 output channel
-                               paFloat32,         // 32-bit floating-point samples
-                               48000,             // Sample rate
-                               AUDIO_BUFFER_SIZE, // Frames per buffer
-                               audioCallback,     // Callback function
-                               synth);            // No user data
-    if (err != paNoError)
-    {
-        fprintf(stderr, "PortAudio error: %s\n", Pa_GetErrorText(err));
-        Pa_Terminate();
-        return 1;
-    }
-
-    // Start the audio stream
-    printf("Starting audio stream...\n");
-    err = Pa_StartStream(stream);
-    if (err != paNoError)
-    {
-        fprintf(stderr, "PortAudio error: %s\n", Pa_GetErrorText(err));
-        Pa_Terminate();
-        return 1;
+    int thread_error = pthread_create(&midi_thread, NULL, midi_thread_func, &midi_data);
+    if (thread_error != 0) {
+        fprintf(stderr, "Creating MIDI thread: %s\n", strerror(thread_error));
+        goto stop_audio;
     }
 
     printf("Playing sound. Press Enter to stop.\n");
-    getchar(); // Wait for user input
+    getchar();
 
+    atomic_store_explicit(&midi_data.stop_requested, true, memory_order_relaxed);
+    void *midi_result;
+    thread_error = pthread_join(midi_thread, &midi_result);
+    if (thread_error != 0) {
+        fprintf(stderr, "Joining MIDI thread: %s\n", strerror(thread_error));
+        // Its resources may still be in use, so let the process reclaim them.
+        return EXIT_FAILURE;
+    }
+    failed = midi_result != NULL;
 
-/*============================   Stop Program   =============================*/
-    Pa_StopStream(stream);
-    Pa_CloseStream(stream);
-    Pa_Terminate();
-    printf("Audio stream stopped.\n");
-
-    printf("Cleaning up synth...\n");
+stop_audio:
+    failed |= report_audio_error("Stopping audio stream", Pa_StopStream(stream));
+close_stream:
+    failed |= report_audio_error("Closing audio stream", Pa_CloseStream(stream));
+terminate_audio:
+    failed |= report_audio_error("Terminating PortAudio", Pa_Terminate());
+close_midi:
+    err = snd_seq_close(midi_data.seq_handle);
+    if (err < 0) {
+        fprintf(stderr, "Closing MIDI sequencer: %s\n", snd_strerror(err));
+        failed = 1;
+    }
+free_synth:
     synth_free(synth);
-
-    return 0;
+    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

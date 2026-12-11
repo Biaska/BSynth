@@ -1,174 +1,169 @@
+#include <errno.h>
+#include <poll.h>
+#include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <alsa/asoundlib.h>
-#include <pthread.h>
-#include "sineSynth.h"  // Your synth header with synth_noteOn / synth_noteOff prototypes
+
 #include "midiThread.h"
 
+#define MIDI_POLL_TIMEOUT_MS 50
 
-/*
- * subscribe_to_port()
- *
- * Given the ALSA sequencer handle, the local (destination) port number,
- * and a remote client/port pair, this function subscribes to that port
- * if it is not our own port.
- */
-void subscribe_to_port(snd_seq_t *seq_handle, int local_port, int client, int port)
+static void subscribe_to_port(const MidiThreadData *data, const snd_seq_port_info_t *port_info)
 {
-    /* Do not subscribe to our own port */
-    if (client == snd_seq_client_id(seq_handle))
+    int client = snd_seq_port_info_get_client(port_info);
+    unsigned int capabilities = snd_seq_port_info_get_capability(port_info);
+    unsigned int required = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ;
+
+    if (client == SND_SEQ_CLIENT_SYSTEM || client == snd_seq_client_id(data->seq_handle) ||
+        (capabilities & required) != required) {
         return;
-    
-    snd_seq_addr_t sender, dest;
-    sender.client = client;
-    sender.port  = port;
-    dest.client  = snd_seq_client_id(seq_handle);
-    dest.port    = local_port;
-    
-    snd_seq_port_subscribe_t *subs;
-    snd_seq_port_subscribe_alloca(&subs);
-    snd_seq_port_subscribe_set_sender(subs, &sender);
-    snd_seq_port_subscribe_set_dest(subs, &dest);
-    snd_seq_port_subscribe_set_queue(subs, 1);
-    snd_seq_port_subscribe_set_time_update(subs, 1);
-    snd_seq_port_subscribe_set_time_real(subs, 1);
-    
-    int err = snd_seq_subscribe_port(seq_handle, subs);
-    if (err < 0) {
-        fprintf(stderr, "Error subscribing to %d:%d - %s\n", client, port, snd_strerror(err));
     }
-    else {
-        printf("Subscribed to %d:%d successfully.\n", client, port);
+
+    int port = snd_seq_port_info_get_port(port_info);
+    int err = snd_seq_connect_from(data->seq_handle, data->local_port, client, port);
+    // A port can appear in both the initial scan and the announce stream.
+    if (err < 0 && err != -EBUSY) {
+        fprintf(stderr, "Error subscribing to %d:%d: %s\n", client, port, snd_strerror(err));
     }
 }
 
-
-/*
- * scan_and_subscribe_ports()
- *
- * This function iterates over all current ALSA clients and their ports.
- * For each port that has the capabilities to send MIDI (i.e. it supports
- * READ and subscription for READ), it calls subscribe_to_port() to
- * subscribe to it.
- */
-void scan_and_subscribe_ports(snd_seq_t *seq_handle, int local_port)
+static void scan_and_subscribe_ports(const MidiThreadData *data)
 {
-    snd_seq_client_info_t *cinfo;
-    snd_seq_port_info_t *pinfo;
-    snd_seq_client_info_alloca(&cinfo);
-    snd_seq_port_info_alloca(&pinfo);
+    snd_seq_client_info_t *client_info;
+    snd_seq_port_info_t *port_info;
+    snd_seq_client_info_alloca(&client_info);
+    snd_seq_port_info_alloca(&port_info);
 
-    /* Iterate over all clients */
-    snd_seq_client_info_set_client(cinfo, -1);
-    while (snd_seq_query_next_client(seq_handle, cinfo) >= 0) {
-        int client = snd_seq_client_info_get_client(cinfo);
-        /* Iterate over each port for the current client */
-        snd_seq_port_info_set_client(pinfo, client);
-        snd_seq_port_info_set_port(pinfo, -1);
-        while (snd_seq_query_next_port(seq_handle, pinfo) >= 0) {
-            unsigned int cap = snd_seq_port_info_get_capability(pinfo);
-            /* Check if the port can send events (READ) and accepts subscriptions for READ */
-            if ((cap & SND_SEQ_PORT_CAP_READ) && (cap & SND_SEQ_PORT_CAP_SUBS_READ)) {
-                int port = snd_seq_port_info_get_port(pinfo);
-                subscribe_to_port(seq_handle, local_port, client, port);
-            }
+    snd_seq_client_info_set_client(client_info, -1);
+    while (snd_seq_query_next_client(data->seq_handle, client_info) >= 0) {
+        snd_seq_port_info_set_client(port_info, snd_seq_client_info_get_client(client_info));
+        snd_seq_port_info_set_port(port_info, -1);
+        while (snd_seq_query_next_port(data->seq_handle, port_info) >= 0) {
+            subscribe_to_port(data, port_info);
         }
     }
 }
 
-
-snd_seq_t *midi_init()
+int midi_init(MidiThreadData *data, SineSynth *synth)
 {
     snd_seq_t *seq_handle;
-    int err = snd_seq_open(&seq_handle, "default", SND_SEQ_OPEN_INPUT, 0);
+    int err = snd_seq_open(&seq_handle, "default", SND_SEQ_OPEN_INPUT, SND_SEQ_NONBLOCK);
     if (err < 0) {
         fprintf(stderr, "Error opening sequencer: %s\n", snd_strerror(err));
-        exit(1);
+        return err;
     }
-    snd_seq_set_client_name(seq_handle, "BSynth");
 
-    int in_port = snd_seq_create_simple_port(seq_handle, "Input Port",
-                                             SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE,
-                                             SND_SEQ_PORT_TYPE_MIDI_GENERIC);
-    if (in_port < 0) {
-        fprintf(stderr, "Error creating sequencer port: %s\n", snd_strerror(in_port));
-        snd_seq_close(seq_handle);
-        exit(1);
+    err = snd_seq_set_client_name(seq_handle, "BSynth");
+    if (err < 0) {
+        fprintf(stderr, "Error naming MIDI client: %s\n", snd_strerror(err));
+        goto close_sequencer;
     }
+
+    int local_port = snd_seq_create_simple_port(seq_handle, "Input Port",
+                                                SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE,
+                                                SND_SEQ_PORT_TYPE_MIDI_GENERIC);
+    if (local_port < 0) {
+        err = local_port;
+        fprintf(stderr, "Error creating sequencer port: %s\n", snd_strerror(err));
+        goto close_sequencer;
+    }
+
+    // Listen before scanning so a port created during the scan is also discovered.
+    err = snd_seq_connect_from(seq_handle, local_port, SND_SEQ_CLIENT_SYSTEM,
+                               SND_SEQ_PORT_SYSTEM_ANNOUNCE);
+    if (err < 0) {
+        fprintf(stderr, "Error subscribing to sequencer announcements: %s\n", snd_strerror(err));
+        goto close_sequencer;
+    }
+
+    data->seq_handle = seq_handle;
+    data->local_port = local_port;
+    data->synth = synth;
+    atomic_init(&data->stop_requested, false);
+    scan_and_subscribe_ports(data);
     printf("MIDI sequencer port created (client %d, port %d).\n",
-     snd_seq_client_id(seq_handle), in_port);
+           snd_seq_client_id(seq_handle), local_port);
+    return 0;
 
-    /* Scan and subscribe to all currently available MIDI ports */
-    scan_and_subscribe_ports(seq_handle, in_port);
-
-    return seq_handle;
+close_sequencer:
+    snd_seq_close(seq_handle);
+    return err;
 }
 
-/*
- * midi_thread_func()
- *
- * This is the event loop thread. In addition to handling Note On/Off events,
- * we also listen for SND_SEQ_EVENT_PORT_START events, which are generated when
- * a new port appears (i.e. when a MIDI device is plugged in). When such an event
- * is received, we check the new port’s capabilities and subscribe to it if appropriate.
- *
- * Make sure that your MidiThreadData structure (in midiThread.h) includes an int
- * for the local port number (e.g. `int local_port;`).
- */
+static void handle_event(const MidiThreadData *data, const snd_seq_event_t *event)
+{
+    switch (event->type) {
+        case SND_SEQ_EVENT_NOTEON:
+            if (event->data.note.velocity == 0) {
+                synth_noteOff(data->synth, event->data.note.note);
+            } else {
+                synth_noteOn(data->synth, event->data.note.note, event->data.note.velocity);
+            }
+            break;
+        case SND_SEQ_EVENT_NOTEOFF:
+            synth_noteOff(data->synth, event->data.note.note);
+            break;
+        case SND_SEQ_EVENT_PORT_START: {
+            if (event->source.client != SND_SEQ_CLIENT_SYSTEM ||
+                event->source.port != SND_SEQ_PORT_SYSTEM_ANNOUNCE) {
+                break;
+            }
+            snd_seq_port_info_t *port_info;
+            snd_seq_port_info_alloca(&port_info);
+            if (snd_seq_get_any_port_info(data->seq_handle, event->data.addr.client,
+                                          event->data.addr.port, port_info) >= 0) {
+                subscribe_to_port(data, port_info);
+            }
+            break;
+        }
+    }
+}
+
 void *midi_thread_func(void *arg)
 {
-    MidiThreadData *data = (MidiThreadData *)arg;
+    MidiThreadData *data = arg;
     snd_seq_t *seq_handle = data->seq_handle;
-    SineSynth *synth = data->synth;
-    int local_port = data->local_port;  // Our port number, set in midi_init()
-    snd_seq_event_t *event;
+    int count = snd_seq_poll_descriptors_count(seq_handle, POLLIN);
+    if (count <= 0) {
+        fprintf(stderr, "No MIDI input poll descriptors available.\n");
+        return data;
+    }
 
-    while (1) {
-        // This call blocks until an event is available.
-        if (snd_seq_event_input(seq_handle, &event) >= 0) {
-            if (event) {
-                switch (event->type) {
-                    case SND_SEQ_EVENT_NOTEON: {
-                        int note = event->data.note.note;
-                        int velocity = event->data.note.velocity;
-                        // Some devices send Note On with velocity 0 to indicate Note Off.
-                        if (velocity == 0) {
-                            printf("MIDI: Note Off: note=%d\n", note);
-                            synth_noteOff(synth, note);
-                        } else {
-                            printf("MIDI: Note On: note=%d vel=%d\n", note, velocity);
-                            synth_noteOn(synth, note, (uint8_t)velocity);
-                        }
-                        break;
-                    }
-                    case SND_SEQ_EVENT_NOTEOFF: {
-                        int note = event->data.note.note;
-                        printf("MIDI: Note Off: note=%d\n", note);
-                        synth_noteOff(synth, note);
-                        break;
-                    }
-                    case SND_SEQ_EVENT_CLIENT_START: 
-                    case SND_SEQ_EVENT_PORT_START: {
-                        int client = event->data.addr.client;
-                        int port   = event->data.addr.port;
-                        subscribe_to_port(seq_handle, local_port, client, port);
-                        break;
-                    }
+    struct pollfd descriptors[count];
+    int err = snd_seq_poll_descriptors(seq_handle, descriptors, count, POLLIN);
+    if (err <= 0) {
+        fprintf(stderr, "Could not get MIDI input poll descriptors.\n");
+        return data;
+    }
+    count = err;
 
-                    case SND_SEQ_EVENT_PORT_EXIT:
-                    case SND_SEQ_EVENT_CLIENT_EXIT:
-                    case SND_SEQ_EVENT_PORT_UNSUBSCRIBED:
-                        int client = event->data.addr.client;
-                        int port   = event->data.addr.port;
-                        snd_seq_disconnect_from(seq_handle, local_port, client, port);
-                        break;
-                    default:
-                        // For other events, just print a message.
-                        printf("MIDI: Received event type %d\n", event->type);
-                        break;
+    while (!atomic_load_explicit(&data->stop_requested, memory_order_relaxed)) {
+        // Read first to drain events already buffered by ALSA before polling the fd.
+        snd_seq_event_t *event;
+        err = snd_seq_event_input(seq_handle, &event);
+        if (err >= 0) {
+            handle_event(data, event);
+            snd_seq_free_event(event);
+        } else if (err == -EAGAIN) {
+            int ready = poll(descriptors, count, MIDI_POLL_TIMEOUT_MS);
+            if (ready < 0) {
+                if (errno == EINTR) {
+                    continue;
                 }
-                snd_seq_free_event(event);
+                perror("Polling MIDI input");
+                return data;
             }
+            unsigned short events;
+            if (ready > 0 &&
+                (snd_seq_poll_descriptors_revents(seq_handle, descriptors, count, &events) < 0 ||
+                 (events & (POLLERR | POLLHUP | POLLNVAL)))) {
+                fprintf(stderr, "MIDI input poll reported a device error.\n");
+                return data;
+            }
+        } else if (err == -ENOSPC) {
+            fprintf(stderr, "MIDI input overrun. Some events were lost.\n");
+        } else if (err != -EINTR) {
+            fprintf(stderr, "Error reading MIDI input: %s\n", snd_strerror(err));
+            return data;
         }
     }
 

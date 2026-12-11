@@ -1,6 +1,6 @@
 # BSynth project context
 
-Last reviewed: 2026-12-10. The build and hardware-free test described below were verified on Ubuntu Linux.
+Last reviewed: 2026-12-10. The build and hardware-free test described below were verified on Linux.
 
 ## Goal and current state
 
@@ -20,7 +20,7 @@ USB MIDI device -> ALSA sequencer -> midiThread.c -> synth_noteOn / synth_noteOf
 output device <- mono float samples <- synth_tick <- PortAudio callback
 ```
 
-`sineSynthesizer.c` initializes a 500,000-byte LEAF memory pool, the sine synth, an ALSA sequencer connection, a POSIX MIDI thread, and a PortAudio output stream. PortAudio requests 128-frame buffers at 48 kHz. The callback mixes the active voices and divides by the reported active-voice count. The program waits for Enter, then stops audio.
+`sineSynthesizer.c` initializes a 500,000-byte LEAF memory pool, the sine synth, an ALSA sequencer connection, a POSIX MIDI thread, and a PortAudio output stream. PortAudio requests 128-frame buffers at 48 kHz. The callback mixes the active voices and divides by the reported active-voice count. The main thread owns resource setup and teardown. MIDI initialization stores the ALSA sequencer handle and the local input port together, subscribes to system port announcements, and scans for existing MIDI sources. The MIDI worker starts after the audio stream is ready. It reads ALSA in nonblocking mode and polls for up to 50 ms when idle so it can check the stop request even without MIDI traffic. Enter or end of input initiates shutdown. Main requests a MIDI stop and joins the worker, stops and closes audio, closes the sequencer, then frees the synth. Startup failures release the resources acquired before the failure.
 
 `sineSynth.c` owns the synth functions. `tSimplePoly` assigns MIDI notes to up to eight voices; each voice has a LEAF `tCycle` sine oscillator. Note-on converts MIDI pitch to hertz and sets oscillator frequency. The oscillator handles currently live in a file-global array, so multiple `SineSynth` instances would share them. The `sampleRate` argument to `synth_init` is currently unused.
 
@@ -42,25 +42,21 @@ output device <- mono float samples <- synth_tick <- PortAudio callback
 - C application using GCC-style compilation, POSIX threads, ALSA sequencer MIDI, PortAudio output, and the bundled LEAF DSP library. LEAF also contains C++ test sources, which are separate from the application.
 - Run `make` from the repository root to build `build/sineSynthesizer` and `make test` to run the voice-stealing regression. The root Makefile uses the bundled LEAF Makefile and places generated files under `build/`.
 - The LEAF Makefile uses `vpath`, so its `leaf.c` entry can resolve to `Src/leaf.c`. The file's location alone is not a Makefile defect.
-- The application build needs a C toolchain, GNU Make, and ALSA and PortAudio development headers and libraries. The test needs GNU Make and a C toolchain. The application linked and the test passed on Ubuntu Linux. Raspberry Pi and live MIDI/audio operation remain unverified.
+- The application build needs a C toolchain, GNU Make, and ALSA and PortAudio development headers and libraries. The test needs GNU Make and a C toolchain. The application linked and the voice-stealing test passed on Linux. This environment has no `/dev/snd`, so it can exercise the ALSA-open failure path. Controller discovery, hot plug, and normal audio shutdown on a Raspberry Pi remain unverified.
 
 ## Known issues, in priority order
 
 1. **Thread ownership:** The MIDI thread mutates `tSimplePoly` and oscillator state while the PortAudio callback reads and ticks the same state. This is a C data race. Prefer a bounded MIDI event queue, with the audio callback as the only thread that changes synth state. Do not solve this by blocking the audio callback on a mutex.
-2. **Uninitialized MIDI port:** `MidiThreadData.local_port` is read by the MIDI thread but is never set in `main`. MIDI initialization should return both the sequencer handle and local port number.
-3. **Incomplete hot plug:** The code handles ALSA client/port start events but does not subscribe to the ALSA system announce port. New ports also need capability checks before subscription.
-4. **Shutdown and errors:** The MIDI thread has an endless blocking loop; `main` does not stop or join it or close the ALSA handle before freeing the synth. Startup error paths also skip cleanup.
-5. **Sound and gain:** There is no amplitude envelope or velocity scaling, so note edges can click. Gain is divided by LEAF's note-stack count, which may differ from the number of rendered voices during stealing; abrupt changes can cause audible jumps.
-6. **Draft synth safety:** `synth.c` stores addresses of loop-local oscillator handles, casts incompatible function pointer types, does not free existing oscillators when changing type, and indexes oscillator handles with an unchecked note-off result. It needs redesign before integration.
-7. **Extensibility:** Sine oscillator handles are global, constants such as voice count are duplicated, and the current sine-only function pointers add little value. Put per-voice state and configuration inside a synth instance before adding effects or waveform selection.
+2. **Sound and gain:** There is no amplitude envelope or velocity scaling, so note edges can click. Gain is divided by LEAF's note-stack count, which may differ from the number of rendered voices during stealing; abrupt changes can cause audible jumps.
+3. **Draft synth safety:** `synth.c` stores addresses of loop-local oscillator handles, casts incompatible function pointer types, does not free existing oscillators when changing type, and indexes oscillator handles with an unchecked note-off result. It needs redesign before integration.
+4. **Extensibility:** Sine oscillator handles are global, constants such as voice count are duplicated, and the current sine-only function pointers add little value. Put per-voice state and configuration inside a synth instance before adding effects or waveform selection.
 
 ## Suggested next sequence
 
 The current sine synth checks LEAF voice indices and retunes recovered notes. The regression fills eight voices, forces a steal, and checks that releasing the ninth note restores the original voice at 440 Hz.
 
-1. Fix MIDI port initialization and orderly startup/shutdown.
-2. Give the audio thread sole ownership of synth state via a bounded MIDI event queue.
-3. Add per-voice envelopes, velocity gain, and an explicit mix gain policy.
-4. Rework waveform selection using correctly typed LEAF handles; then add effects and more parameters.
+1. Give the audio thread sole ownership of synth state via a bounded MIDI event queue.
+2. Add per-voice envelopes, velocity gain, and an explicit mix gain policy.
+3. Rework waveform selection using correctly typed LEAF handles; then add effects and more parameters.
 
 Keep this document aligned with the source as those steps land. Record build commands and actual test results once a Linux environment is available.

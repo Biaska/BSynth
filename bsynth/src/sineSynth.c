@@ -34,6 +34,10 @@ void synth_setOscillators(SineSynth *synth)
 SineSynth *synth_init(LEAF *leaf, int sampleRate)
 {
     SineSynth *synth = (SineSynth *)malloc(sizeof(SineSynth));
+    if (synth == NULL)
+    {
+        return NULL;
+    }
     synth->leaf = leaf;
     tSimplePoly_init(&synth->poly, MAX_VOICES, leaf);
     synth_setOscillators(synth);
