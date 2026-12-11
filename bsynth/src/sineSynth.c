@@ -78,8 +78,13 @@ float synth_tick(SineSynth *synth)
 // Handle MIDI Note On
 void synth_noteOn(SineSynth *synth, int note, uint8_t velocity)
 {
+    if (note < 0 || note > 127)
+    {
+        return;
+    }
+
     int voice = tSimplePoly_noteOn(synth->poly, note, velocity);
-    if (voice >= 0 && synth->setFreq)
+    if (voice >= 0 && voice < MAX_VOICES && synth->setFreq)
     {
         float freq = midiToHz(note);
         synth->setFreq(synth->oscillators[voice], freq);
@@ -89,9 +94,18 @@ void synth_noteOn(SineSynth *synth, int note, uint8_t velocity)
 // Handle MIDI Note Off
 void synth_noteOff(SineSynth *synth, int note)
 {
-    if (tSimplePoly_findVoiceAssignedToNote(synth->poly, note) >= 0)
+    if (note < 0 || note > 127)
     {
-        int voice = tSimplePoly_noteOff(synth->poly, note);
-        synth->setFreq(synth->oscillators[voice], 0);
+        return;
+    }
+
+    // LEAF returns -1 when it reassigns this voice to a stolen note.
+    int voice = tSimplePoly_findVoiceAssignedToNote(synth->poly, note);
+    tSimplePoly_noteOff(synth->poly, note);
+    if (voice >= 0 && voice < MAX_VOICES)
+    {
+        int recoveredNote = tSimplePoly_getPitchAndCheckActive(synth->poly, voice);
+        float frequency = recoveredNote >= 0 ? midiToHz(recoveredNote) : 0.0f;
+        synth->setFreq(synth->oscillators[voice], frequency);
     }
 }

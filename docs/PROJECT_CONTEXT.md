@@ -1,6 +1,6 @@
 # BSynth project context
 
-Last reviewed: 2026-12-10. This is a snapshot of the source files reviewed, not a claim that the program builds or runs on the current machine.
+Last reviewed: 2026-12-10. The build and hardware-free test described below were verified on Ubuntu Linux.
 
 ## Goal and current state
 
@@ -40,27 +40,27 @@ output device <- mono float samples <- synth_tick <- PortAudio callback
 ## Technologies and build shape
 
 - C application using GCC-style compilation, POSIX threads, ALSA sequencer MIDI, PortAudio output, and the bundled LEAF DSP library. LEAF also contains C++ test sources, which are separate from the application.
-- There is no top-level application Makefile or CMake target. A sample GCC link command is in `sineSynthesizer.c`; LEAF has its own `bsynth/src/leaf/Makefile` for `libleaf.a`.
+- Run `make` from the repository root to build `build/sineSynthesizer` and `make test` to run the voice-stealing regression. The root Makefile uses the bundled LEAF Makefile and places generated files under `build/`.
 - The LEAF Makefile uses `vpath`, so its `leaf.c` entry can resolve to `Src/leaf.c`. The file's location alone is not a Makefile defect.
-- Linux development headers/libraries for ALSA and PortAudio and a C toolchain are needed to build. A clean Linux build and a run with MIDI/audio devices have not been verified in this review.
+- The application build needs a C toolchain, GNU Make, and ALSA and PortAudio development headers and libraries. The test needs GNU Make and a C toolchain. The application linked and the test passed on Ubuntu Linux. Raspberry Pi and live MIDI/audio operation remain unverified.
 
 ## Known issues, in priority order
 
 1. **Thread ownership:** The MIDI thread mutates `tSimplePoly` and oscillator state while the PortAudio callback reads and ticks the same state. This is a C data race. Prefer a bounded MIDI event queue, with the audio callback as the only thread that changes synth state. Do not solve this by blocking the audio callback on a mutex.
-2. **Invalid note-off index:** In `sineSynth.c`, `tSimplePoly_noteOff` can return `-1` when LEAF recovers a stolen note; the code then indexes `oscillators[-1]`. The draft `synth.c` has the same unchecked-index problem. Check the result and handle retuning on voice recovery.
-3. **Uninitialized MIDI port:** `MidiThreadData.local_port` is read by the MIDI thread but is never set in `main`. MIDI initialization should return both the sequencer handle and local port number.
-4. **Incomplete hot plug:** The code handles ALSA client/port start events but does not subscribe to the ALSA system announce port. New ports also need capability checks before subscription.
-5. **Shutdown and errors:** The MIDI thread has an endless blocking loop; `main` does not stop or join it or close the ALSA handle before freeing the synth. Startup error paths also skip cleanup.
-6. **Sound and gain:** There is no amplitude envelope or velocity scaling, so note edges can click. Gain is divided by LEAF's note-stack count, which may differ from the number of rendered voices during stealing; abrupt changes can cause audible jumps.
-7. **Draft synth safety:** `synth.c` stores addresses of loop-local oscillator handles, casts incompatible function pointer types, and does not free existing oscillators when changing type. It needs redesign before integration.
-8. **Extensibility:** Sine oscillator handles are global, constants such as voice count are duplicated, and the current sine-only function pointers add little value. Put per-voice state and configuration inside a synth instance before adding effects or waveform selection.
+2. **Uninitialized MIDI port:** `MidiThreadData.local_port` is read by the MIDI thread but is never set in `main`. MIDI initialization should return both the sequencer handle and local port number.
+3. **Incomplete hot plug:** The code handles ALSA client/port start events but does not subscribe to the ALSA system announce port. New ports also need capability checks before subscription.
+4. **Shutdown and errors:** The MIDI thread has an endless blocking loop; `main` does not stop or join it or close the ALSA handle before freeing the synth. Startup error paths also skip cleanup.
+5. **Sound and gain:** There is no amplitude envelope or velocity scaling, so note edges can click. Gain is divided by LEAF's note-stack count, which may differ from the number of rendered voices during stealing; abrupt changes can cause audible jumps.
+6. **Draft synth safety:** `synth.c` stores addresses of loop-local oscillator handles, casts incompatible function pointer types, does not free existing oscillators when changing type, and indexes oscillator handles with an unchecked note-off result. It needs redesign before integration.
+7. **Extensibility:** Sine oscillator handles are global, constants such as voice count are duplicated, and the current sine-only function pointers add little value. Put per-voice state and configuration inside a synth instance before adding effects or waveform selection.
 
 ## Suggested next sequence
 
-1. Add a reproducible top-level Linux build and a small non-hardware synth test harness.
-2. Fix note-off bounds, MIDI port initialization, and orderly startup/shutdown.
-3. Give the audio thread sole ownership of synth state via a bounded MIDI event queue.
-4. Add per-voice envelopes, velocity gain, and an explicit mix gain policy.
-5. Rework waveform selection using correctly typed LEAF handles; then add effects and more parameters.
+The current sine synth checks LEAF voice indices and retunes recovered notes. The regression fills eight voices, forces a steal, and checks that releasing the ninth note restores the original voice at 440 Hz.
+
+1. Fix MIDI port initialization and orderly startup/shutdown.
+2. Give the audio thread sole ownership of synth state via a bounded MIDI event queue.
+3. Add per-voice envelopes, velocity gain, and an explicit mix gain policy.
+4. Rework waveform selection using correctly typed LEAF handles; then add effects and more parameters.
 
 Keep this document aligned with the source as those steps land. Record build commands and actual test results once a Linux environment is available.
