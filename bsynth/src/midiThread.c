@@ -7,6 +7,14 @@
 
 #define MIDI_POLL_TIMEOUT_MS 50
 
+/**
+ * Subscribe the local input to an eligible ALSA source.
+ *
+ * Skip the system and local clients and require the source to support read subscriptions. An existing subscription is accepted.
+ *
+ * @param data Worker state containing the sequencer and destination port.
+ * @param port_info ALSA description of the candidate source port.
+ */
 static void subscribe_to_port(const MidiThreadData *data, const snd_seq_port_info_t *port_info)
 {
     int client = snd_seq_port_info_get_client(port_info);
@@ -26,6 +34,11 @@ static void subscribe_to_port(const MidiThreadData *data, const snd_seq_port_inf
     }
 }
 
+/**
+ * Discover eligible MIDI sources already present when the sequencer opens.
+ *
+ * @param data Worker state containing the open sequencer and local input port.
+ */
 static void scan_and_subscribe_ports(const MidiThreadData *data)
 {
     snd_seq_client_info_t *client_info;
@@ -89,6 +102,14 @@ close_sequencer:
     return err;
 }
 
+/**
+ * Translate ALSA note events and handle system port-start announcements.
+ *
+ * A note-on with zero velocity travels through the queue as a note-off.
+ *
+ * @param data Worker state containing the note queue and sequencer.
+ * @param event ALSA event borrowed for the duration of this call.
+ */
 static void handle_event(const MidiThreadData *data, const snd_seq_event_t *event)
 {
     switch (event->type) {

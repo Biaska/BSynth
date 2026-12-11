@@ -1,5 +1,12 @@
 #include <alsa/asoundlib.h>
 
+/**
+ * Run the standalone ALSA MIDI input example.
+ *
+ * Subscribe to the hard-coded source at client 16, port 0 and print note and controller events in a blocking loop.
+ *
+ * @return One if opening the sequencer or creating the local port fails.
+ */
 int main(){
 
     // open sequencer

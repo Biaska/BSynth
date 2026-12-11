@@ -2,13 +2,17 @@
 #include <math.h>
 #include <stdlib.h>
 
-// Helper function to convert MIDI note to frequency
+/**
+ * Convert a MIDI pitch to its equal-tempered frequency.
+ *
+ * @param midiNote MIDI pitch number.
+ * @return Frequency in hertz with MIDI note 69 at 440 Hz.
+ */
 static float midiToHz(int midiNote)
 {
     return 440.0f * powf(2.0f, (midiNote - 69) / 12.0f);
 }
 
-// Function to initialize a specific oscillator type
 void synth_setOscillatorType(Synth *synth, OscillatorType oscType)
 {
     // Assign function pointers based on the oscillator type
@@ -65,7 +69,6 @@ void synth_setOscillatorType(Synth *synth, OscillatorType oscType)
     }
 }
 
-// Initialize the synthesizer
 Synth *synth_init(LEAF *leaf, int sampleRate, OscillatorType oscType)
 {
     Synth *synth = (Synth *)malloc(sizeof(Synth));
@@ -75,7 +78,6 @@ Synth *synth_init(LEAF *leaf, int sampleRate, OscillatorType oscType)
     return synth;
 }
 
-// Free synth from mempool memory
 void synth_free(Synth *synth)
 {
     for (int i = 0; i<MAX_VOICES; i++)
@@ -90,13 +92,11 @@ void synth_free(Synth *synth)
     free(synth);
 }
 
-// Get the number of active voices
 int synth_getNumActiveVoices(Synth *synth)
 {
     return tSimplePoly_getNumActiveVoices(synth->poly);
 }
 
-// Handle tick for all oscillators
 float synth_tick(Synth *synth)
 {
     float sample = 0.0f;
@@ -110,7 +110,6 @@ float synth_tick(Synth *synth)
     return sample;
 }
 
-// Handle MIDI Note On
 void synth_noteOn(Synth *synth, int note, uint8_t velocity)
 {
     int voice = tSimplePoly_noteOn(synth->poly, note, velocity);
@@ -121,7 +120,6 @@ void synth_noteOn(Synth *synth, int note, uint8_t velocity)
     }
 }
 
-// Handle MIDI Note Off
 void synth_noteOff(Synth *synth, int note)
 {
     int voice = tSimplePoly_noteOff(synth->poly, note);

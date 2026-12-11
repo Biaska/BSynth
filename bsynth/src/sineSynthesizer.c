@@ -18,13 +18,30 @@ typedef struct {
     MidiQueue queue;
 } AudioData;
 
+/**
+ * Provide a random value for LEAF.
+ *
+ * @return A value from 0.0 through 1.0.
+ */
 float randomNumber()
 {
     return (float)rand() / (float)RAND_MAX;
 }
 
 
-// Audio callback function for PortAudio
+/**
+ * Apply queued MIDI events and render one mono output buffer.
+ *
+ * This callback owns the synth during playback. On queue reset it releases all notes before rendering.
+ *
+ * @param inputBuffer Unused input buffer for this output-only stream.
+ * @param outputBuffer PortAudio buffer for mono float samples.
+ * @param framesPerBuffer Number of frames to render.
+ * @param timeInfo PortAudio timing information. Unused.
+ * @param statusFlags PortAudio callback flags. Unused.
+ * @param userData Pointer to AudioData that remains valid while the stream is open.
+ * @return paContinue to keep the stream running.
+ */
 static int audioCallback(const void *inputBuffer,
                          void *outputBuffer,
                          unsigned long framesPerBuffer,
@@ -69,6 +86,13 @@ static int audioCallback(const void *inputBuffer,
     return paContinue;
 }
 
+/**
+ * Print a PortAudio error when an operation fails.
+ *
+ * @param operation Name of the operation being checked.
+ * @param err PortAudio status code.
+ * @return Zero on success or one on failure.
+ */
 static int report_audio_error(const char *operation, PaError err)
 {
     if (err == paNoError) {
@@ -78,6 +102,13 @@ static int report_audio_error(const char *operation, PaError err)
     return 1;
 }
 
+/**
+ * Start the synth, audio stream, and MIDI worker, then wait for Enter or end of input.
+ *
+ * Join the MIDI worker and close the audio stream before freeing the synth.
+ *
+ * @return EXIT_SUCCESS after a clean shutdown or EXIT_FAILURE if an operation fails.
+ */
 int main(void)
 {
     LEAF leaf;

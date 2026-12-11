@@ -4,11 +4,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/**
+ * Supply a deterministic random value to LEAF.
+ *
+ * @return The constant 0.5.
+ */
 static float fixedRandom(void)
 {
     return 0.5f;
 }
 
+/**
+ * Verify that releasing the ninth note restores the stolen A4 at 440 Hz.
+ *
+ * @return EXIT_SUCCESS when voice recovery and tuning match expectations, or EXIT_FAILURE otherwise.
+ */
 int main(void)
 {
     enum { SAMPLE_RATE = 48000, FIRST_NOTE = 69 };
