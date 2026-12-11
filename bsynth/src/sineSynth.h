@@ -5,83 +5,63 @@
 
 #define MAX_VOICES 8
 
-// Function pointer for oscillator tick function
-typedef float (*OscillatorTickFn)(tCycle osc);
-typedef void  (*OscillatorFreeFn)(tCycle *osc);
-typedef void  (*OscillatorInitFn)(tCycle *osc, LEAF *leaf);
-typedef void  (*OscillatorSetFreqFn)(tCycle osc, float freq);
-typedef void  (*OscillatorSetSampleRateFn)(tCycle osc, float sr);
-typedef void  (*OscillatorSetPhaseFn)(tCycle osc, float phase);
-
-// Struct for oscillator voice handling
+/* Each oscillator has a ramp whose target includes the MIDI velocity gain. */
 typedef struct
 {
-    LEAF *leaf;                             // LEAF instance
-    tSimplePoly poly;                       // Poly Handler
-    tCycle *oscillators;         // Generic oscillator pointers
-    OscillatorTickFn tick;                  // Tick function for specific osc
-    OscillatorFreeFn free;                  // Osc free function
-    OscillatorInitFn init;                  // Osc init function
-    OscillatorSetSampleRateFn setSample;    // Osc set sample function
-    OscillatorSetFreqFn setFreq;            // Osc set freq function
-    OscillatorSetPhaseFn setPhase;          // Osc set phase function
+    float gain;
+    float target;
+    float step;
+    int samplesRemaining;
+} SineVoiceEnvelope;
+
+typedef struct
+{
+    tSimplePoly poly;
+    tCycle oscillators[MAX_VOICES];
+    SineVoiceEnvelope envelopes[MAX_VOICES];
+    int attackSamples;
+    int releaseSamples;
 } SineSynth;
 
-
 /**
- * Allocate a sine synth and initialize its LEAF voice allocator and oscillators.
- *
- * Call before starting audio. The oscillator handles are shared across instances, so use one live instance at a time.
+ * Allocate and initialize a sine synth before starting audio.
  *
  * @param leaf Initialized LEAF instance that must outlive the synth.
- * @param sampleRate Requested sample rate in hertz. The oscillators currently use the rate from leaf.
- * @return The initialized synth or NULL if allocating the synth struct fails.
+ * @param sampleRate Positive stream and LEAF sample rate in hertz.
+ * @return Initialized synth, or NULL for an invalid rate or failed heap allocation.
  */
 SineSynth *synth_init(LEAF *leaf, int sampleRate);
+
 /**
- * Release the LEAF voices and heap-allocated synth after audio stops.
+ * Release the LEAF objects and heap-allocated synth after audio stops.
  *
  * @param synth Initialized synth to destroy.
  */
 void synth_free(SineSynth *synth);
+
 /**
- * Read the LEAF count used to normalize the output mix.
+ * Render one mono sample, including any voice release tails.
  *
  * @param synth Initialized synth owned by the calling thread.
- * @return The number of held notes capped at the configured voice limit.
- */
-int synth_getNumActiveVoices(SineSynth *synth);
-/**
- * Advance every sounding oscillator by one sample and sum their outputs.
- *
- * @param synth Initialized synth owned by the calling thread.
- * @return The summed sample before mix gain is applied.
+ * @return Mixed sample scaled by 0.8 divided by the maximum voice count.
  */
 float synth_tick(SineSynth *synth);
+
 /**
- * Configure the sine oscillator callbacks and initialize all voice oscillators.
- *
- * @param synth Synth being initialized with its LEAF instance already set.
- */
-void synth_setOscillators(SineSynth *synth);
-/**
- * Start a MIDI note and tune the voice assigned by LEAF.
- *
- * During playback, call only from the audio callback.
+ * Start a note on the voice assigned by LEAF. Call from the audio callback during playback.
  *
  * @param synth Initialized synth.
- * @param note MIDI pitch from 0 to 127. Values outside this range are ignored.
- * @param velocity MIDI note-on velocity passed to the voice allocator.
+ * @param note MIDI pitch from 0 to 127. Other values are ignored.
+ * @param velocity MIDI velocity from 0 to 127. Zero releases the note. Other values are ignored.
  */
 void synth_noteOn(SineSynth *synth, int note, uint8_t velocity);
+
 /**
- * Release a MIDI note and retune its voice if LEAF restores a stolen note.
- *
- * During playback, call only from the audio callback.
+ * Release a note or start a recovered note on that voice. Call from the audio callback during playback.
  *
  * @param synth Initialized synth.
- * @param note MIDI pitch from 0 to 127. Values outside this range are ignored.
+ * @param note MIDI pitch from 0 to 127. Other values are ignored.
  */
 void synth_noteOff(SineSynth *synth, int note);
 
-#endif // SINESYNTH_H
+#endif

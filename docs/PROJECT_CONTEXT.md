@@ -17,11 +17,11 @@ USB MIDI device -> ALSA sequencer -> MIDI worker -> bounded MIDI note queue
 output device <- mono float samples <- PortAudio callback -> LEAF voices
 ```
 
-`sineSynthesizer.c` initializes a 500,000-byte LEAF memory pool, the sine synth, an ALSA sequencer connection, a POSIX MIDI thread, and a PortAudio output stream. PortAudio requests 128-frame buffers at 48 kHz. The callback mixes the active voices and divides by the reported active-voice count. The main thread owns resource setup and teardown. MIDI initialization stores the ALSA sequencer handle and the local input port together, subscribes to system port announcements, and scans for existing MIDI sources. The MIDI worker starts after the audio stream is ready. It reads ALSA in nonblocking mode and polls for up to 50 ms when idle so it can check the stop request even without MIDI traffic. Enter or end of input initiates shutdown. Main requests a MIDI stop and joins the worker, stops and closes audio, closes the sequencer, then frees the synth. Startup failures release the resources acquired before the failure.
+`sineSynthesizer.c` initializes a 500,000-byte LEAF memory pool, the sine synth, an ALSA sequencer connection, a POSIX MIDI thread, and a PortAudio output stream. PortAudio requests 128-frame buffers at 48 kHz. The callback renders mono samples through the sine synth, which applies fixed gain to the voice mix. The main thread owns resource setup and teardown. MIDI initialization stores the ALSA sequencer handle and the local input port together, subscribes to system port announcements, and scans for existing MIDI sources. The MIDI worker starts after the audio stream is ready. It reads ALSA in nonblocking mode and polls for up to 50 ms when idle so it can check the stop request even without MIDI traffic. Enter or end of input initiates shutdown. Main requests a MIDI stop and joins the worker, stops and closes audio, closes the sequencer, then frees the synth. Startup failures release the resources acquired before the failure.
 
-During playback the PortAudio callback is the sole owner of synth state. The MIDI worker translates ALSA note events into a single-producer, single-consumer queue with 256 slots and lock-free C11 atomics. Note-off and note-on with zero velocity both enter the queue with zero velocity. At the start of each buffer the callback takes a FIFO snapshot and applies those events before rendering samples. If the queue overflows or ALSA reports an input overrun, the producer drops note events until the callback discards the pending batch and releases all notes, including stolen notes. Held keys may need to be played again after this reset.
+During playback the PortAudio callback is the sole owner of synth state. The MIDI worker translates ALSA note events into a single-producer, single-consumer queue with 256 slots and lock-free C11 atomics. Note-off and note-on with zero velocity both enter the queue with zero velocity. At the start of each buffer the callback takes a FIFO snapshot and applies those events before rendering samples. If the queue overflows or ALSA reports an input overrun, the producer drops note events until the callback discards the pending batch and releases all notes, including stolen notes. Sounding notes fade out through their release envelopes. Held keys may need to be played again after this reset.
 
-`sineSynth.c` owns the synth functions. `tSimplePoly` assigns MIDI notes to up to eight voices; each voice has a LEAF `tCycle` sine oscillator. Note-on converts MIDI pitch to hertz and sets oscillator frequency. The oscillator handles currently live in a file-global array, so multiple `SineSynth` instances would share them. The `sampleRate` argument to `synth_init` is currently unused.
+`sineSynth.c` owns the synth functions. `tSimplePoly` assigns MIDI notes to up to eight voices. Each synth instance holds one LEAF `tCycle` oscillator and one amplitude envelope per voice. Note-on converts MIDI pitch to hertz and ramps the gain to velocity divided by 127 over 5 ms. Note-off keeps the oscillator running at the same pitch while its gain ramps to zero over 50 ms. When LEAF reassigns a voice, the oscillator keeps its phase and the gain ramps from its current level to the newly assigned note's velocity. Recovered notes use their original pitch and velocity. The sum of held and releasing voices is scaled by `0.8 / MAX_VOICES`, which leaves 20% peak headroom at full polyphony and keeps each voice's mix gain constant as others enter or leave.
 
 ## Repository map
 
@@ -40,21 +40,14 @@ During playback the PortAudio callback is the sole owner of synth state. The MID
 ## Technologies and build shape
 
 - C application using GCC-style compilation, POSIX threads, ALSA sequencer MIDI, PortAudio output, and the bundled LEAF DSP library. LEAF also contains C++ test sources, which are separate from the application.
-- Run `make` from the repository root to build `build/sineSynthesizer` and `make test` to run the voice-stealing and MIDI queue regressions. The root Makefile uses the bundled LEAF Makefile and places generated files under `build/`.
+- Run `make` from the repository root to build `build/sineSynthesizer` and `make test` to run the envelope, mix gain, voice recovery, and MIDI queue regressions. The root Makefile uses the bundled LEAF Makefile and places generated files under `build/`.
 - The LEAF Makefile uses `vpath`, so its `leaf.c` entry can resolve to `Src/leaf.c`. The file's location alone is not a Makefile defect.
 - The application build needs a C toolchain, GNU Make, and ALSA and PortAudio development headers and libraries. The test needs GNU Make and a C toolchain. The application linked and both regressions passed on Linux. A hardware-free callback check also verified overflow silence and resumed note input. This environment has no `/dev/snd`, so it can exercise the ALSA-open failure path. Controller discovery, hot plug, and normal audio shutdown on a Raspberry Pi remain unverified.
 
 ## Known issues, in priority order
 
-1. **Sound and gain:** There is no amplitude envelope or velocity scaling, so note edges can click. Gain is divided by LEAF's note-stack count capped at the configured voice limit. Abrupt changes can cause audible jumps.
-2. **Draft synth safety:** `synth.c` stores addresses of loop-local oscillator handles, casts incompatible function pointer types, does not free existing oscillators when changing type, and indexes oscillator handles with an unchecked note-off result. It needs redesign before integration.
-3. **Extensibility:** Sine oscillator handles are global, constants such as voice count are duplicated, and the current sine-only function pointers add little value. Put per-voice state and configuration inside a synth instance before adding effects or waveform selection.
+- **Draft synth safety:** `synth.c` stores addresses of loop-local oscillator handles, casts incompatible function pointer types, does not free existing oscillators when changing type, and indexes oscillator handles with an unchecked note-off result. It needs redesign before integration.
 
-## Suggested next sequence
+## Suggested next step
 
-The current sine synth checks LEAF voice indices and retunes recovered notes. The regression fills eight voices, forces a steal, and checks that releasing the ninth note restores the original voice at 440 Hz.
-
-1. Add per-voice envelopes, velocity gain, and an explicit mix gain policy.
-2. Rework waveform selection using correctly typed LEAF handles; then add effects and more parameters.
-
-Keep this document aligned with the source as those steps land. Record build commands and actual test results once a Linux environment is available.
+Rework waveform selection using correctly typed LEAF handles, then add effects and more parameters.

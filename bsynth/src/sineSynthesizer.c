@@ -61,26 +61,14 @@ static int audioCallback(const void *inputBuffer,
         }
     }
 
+    // Apply the queued events before rendering this buffer's envelope steps.
     for (int i = 0; i < count; ++i) {
-        if (events[i].velocity == 0) {
-            synth_noteOff(synth, events[i].note);
-        } else {
-            synth_noteOn(synth, events[i].note, events[i].velocity);
-        }
+        synth_noteOn(synth, events[i].note, events[i].velocity);
     }
 
-    for (unsigned long i = 0; i < framesPerBuffer; i++)
-    {
-        int activeVoices = synth_getNumActiveVoices(synth);
-        float sample = synth_tick(synth);
-
-        // Prevent clipping
-        if (activeVoices > 0)
-        {
-            sample /= activeVoices;
-        }
-
-        *out++ = sample;
+    // The synth applies fixed gain to the sum of held voices and release tails.
+    for (unsigned long i = 0; i < framesPerBuffer; ++i) {
+        *out++ = synth_tick(synth);
     }
 
     return paContinue;

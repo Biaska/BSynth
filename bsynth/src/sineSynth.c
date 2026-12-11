@@ -2,95 +2,114 @@
 #include <math.h>
 #include <stdlib.h>
 
-tCycle oscillators[MAX_VOICES];
+/**
+ * Set up a linear ramp from the gain already reached by the voice.
+ *
+ * @param envelope Envelope to update.
+ * @param target Desired gain between zero and one.
+ * @param samples Positive number of samples in the ramp.
+ */
+static void rampGain(SineVoiceEnvelope *envelope, float target, int samples)
+{
+    envelope->target = target;
+    envelope->step = (target - envelope->gain) / samples;
+    envelope->samplesRemaining = samples;
+}
 
 /**
- * Convert a MIDI pitch to its equal-tempered frequency.
+ * Tune a voice and ramp to the assigned note's velocity.
  *
- * @param midiNote MIDI pitch number.
- * @return Frequency in hertz with MIDI note 69 at 440 Hz.
+ * @param synth Initialized synth.
+ * @param voice Validated voice index.
+ * @param note Assigned MIDI pitch.
  */
-static float midiToHz(int midiNote)
+static void startVoice(SineSynth *synth, int voice, int note)
 {
-    return 440.0f * powf(2.0f, (midiNote - 69) / 12.0f);
+    /* Keep phase and gain continuous when LEAF reuses a sounding voice. */
+    float frequency = 440.0f * powf(2.0f, (note - 69) / 12.0f);
+    float velocityGain = tSimplePoly_getVelocity(synth->poly, voice) / 127.0f;
+    tCycle_setFreq(synth->oscillators[voice], frequency);
+    rampGain(&synth->envelopes[voice], velocityGain, synth->attackSamples);
 }
-
-void synth_setOscillators(SineSynth *synth)
-{   
-    // Assign function pointers
-    synth->tick = (OscillatorTickFn)tCycle_tick;
-    synth->init = (OscillatorInitFn)tCycle_init;
-    synth->free = (OscillatorFreeFn)tCycle_free;
-    synth->setFreq = (OscillatorSetFreqFn)tCycle_setFreq;
-    synth->setSample = (OscillatorSetSampleRateFn)tCycle_setSampleRate;
-    synth->setPhase = (OscillatorSetPhaseFn)tCycle_setPhase;
-    synth->oscillators = oscillators;
-
-    // Initialize all voices with the selected oscillator type
-    for (int i = 0; i < MAX_VOICES; i++)
-    {
-        synth->init(&synth->oscillators[i], synth->leaf);
-    }
-}
-
 
 SineSynth *synth_init(LEAF *leaf, int sampleRate)
 {
-    SineSynth *synth = (SineSynth *)malloc(sizeof(SineSynth));
+    if (sampleRate <= 0)
+    {
+        return NULL;
+    }
+
+    /* Zero-initialize the envelopes so every voice starts silent. */
+    SineSynth *synth = calloc(1, sizeof(*synth));
     if (synth == NULL)
     {
         return NULL;
     }
-    synth->leaf = leaf;
+
+    /* Round the 5 ms attack and 50 ms release up to whole samples. */
+    synth->attackSamples = 1 + (sampleRate - 1) / 200;
+    synth->releaseSamples = 1 + (sampleRate - 1) / 20;
     tSimplePoly_init(&synth->poly, MAX_VOICES, leaf);
-    synth_setOscillators(synth);
+    for (int i = 0; i < MAX_VOICES; ++i)
+    {
+        tCycle_init(&synth->oscillators[i], leaf);
+    }
     return synth;
 }
 
 void synth_free(SineSynth *synth)
 {
-    for (int i = 0; i<MAX_VOICES; i++)
+    /* Return the oscillators and allocator to LEAF before freeing the synth. */
+    for (int i = 0; i < MAX_VOICES; ++i)
     {
-        if (synth->oscillators[i])
-        {
-            synth->free(&synth->oscillators[i]);
-        }
+        tCycle_free(&synth->oscillators[i]);
     }
-
-        tSimplePoly_free(&synth->poly);
+    tSimplePoly_free(&synth->poly);
     free(synth);
-}
-
-int synth_getNumActiveVoices(SineSynth *synth)
-{
-    return tSimplePoly_getNumActiveVoices(synth->poly);
 }
 
 float synth_tick(SineSynth *synth)
 {
     float sample = 0.0f;
-    for (int i = 0; i < MAX_VOICES; i++)
+    for (int i = 0; i < MAX_VOICES; ++i)
     {
-        if (tSimplePoly_isOn(synth->poly, i))
+        /* Render the current gain, including release tails after LEAF frees a slot. */
+        SineVoiceEnvelope *envelope = &synth->envelopes[i];
+        if (envelope->gain > 0.0f)
         {
-            sample += synth->tick(synth->oscillators[i]);
+            sample += tCycle_tick(synth->oscillators[i]) * envelope->gain;
+        }
+
+        /* Land exactly on the target so a completed release stays silent. */
+        if (envelope->samplesRemaining > 0)
+        {
+            --envelope->samplesRemaining;
+            envelope->gain = envelope->samplesRemaining == 0
+                ? envelope->target : envelope->gain + envelope->step;
         }
     }
-    return sample;
+
+    /* Budget for eight simultaneous peaks, with 20% headroom at any note count. */
+    return sample * (0.8f / MAX_VOICES);
 }
 
 void synth_noteOn(SineSynth *synth, int note, uint8_t velocity)
 {
-    if (note < 0 || note > 127)
+    if (note < 0 || note > 127 || velocity > 127)
     {
         return;
     }
-
-    int voice = tSimplePoly_noteOn(synth->poly, note, velocity);
-    if (voice >= 0 && voice < MAX_VOICES && synth->setFreq)
+    if (velocity == 0)
     {
-        float freq = midiToHz(note);
-        synth->setFreq(synth->oscillators[voice], freq);
+        synth_noteOff(synth, note);
+        return;
+    }
+
+    /* LEAF can decline a note-on, including duplicate note-ons. */
+    int voice = tSimplePoly_noteOn(synth->poly, note, velocity);
+    if (voice >= 0 && voice < MAX_VOICES)
+    {
+        startVoice(synth, voice, note);
     }
 }
 
@@ -101,13 +120,20 @@ void synth_noteOff(SineSynth *synth, int note)
         return;
     }
 
-    // LEAF returns -1 when it reassigns this voice to a stolen note.
+    /* Save the index before note-off because LEAF returns -1 when it restores a note. */
     int voice = tSimplePoly_findVoiceAssignedToNote(synth->poly, note);
     tSimplePoly_noteOff(synth->poly, note);
     if (voice >= 0 && voice < MAX_VOICES)
     {
+        /* Recovered notes use their original velocity. Free voices keep their pitch through release. */
         int recoveredNote = tSimplePoly_getPitchAndCheckActive(synth->poly, voice);
-        float frequency = recoveredNote >= 0 ? midiToHz(recoveredNote) : 0.0f;
-        synth->setFreq(synth->oscillators[voice], frequency);
+        if (recoveredNote >= 0)
+        {
+            startVoice(synth, voice, recoveredNote);
+        }
+        else
+        {
+            rampGain(&synth->envelopes[voice], 0.0f, synth->releaseSamples);
+        }
     }
 }
