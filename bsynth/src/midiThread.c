@@ -43,7 +43,7 @@ static void scan_and_subscribe_ports(const MidiThreadData *data)
     }
 }
 
-int midi_init(MidiThreadData *data, SineSynth *synth)
+int midi_init(MidiThreadData *data, MidiQueue *queue)
 {
     snd_seq_t *seq_handle;
     int err = snd_seq_open(&seq_handle, "default", SND_SEQ_OPEN_INPUT, SND_SEQ_NONBLOCK);
@@ -77,7 +77,7 @@ int midi_init(MidiThreadData *data, SineSynth *synth)
 
     data->seq_handle = seq_handle;
     data->local_port = local_port;
-    data->synth = synth;
+    data->queue = queue;
     atomic_init(&data->stop_requested, false);
     scan_and_subscribe_ports(data);
     printf("MIDI sequencer port created (client %d, port %d).\n",
@@ -93,14 +93,13 @@ static void handle_event(const MidiThreadData *data, const snd_seq_event_t *even
 {
     switch (event->type) {
         case SND_SEQ_EVENT_NOTEON:
-            if (event->data.note.velocity == 0) {
-                synth_noteOff(data->synth, event->data.note.note);
-            } else {
-                synth_noteOn(data->synth, event->data.note.note, event->data.note.velocity);
-            }
+            midi_queue_push(data->queue, (MidiNoteEvent){
+                .note = event->data.note.note,
+                .velocity = event->data.note.velocity,
+            });
             break;
         case SND_SEQ_EVENT_NOTEOFF:
-            synth_noteOff(data->synth, event->data.note.note);
+            midi_queue_push(data->queue, (MidiNoteEvent){.note = event->data.note.note});
             break;
         case SND_SEQ_EVENT_PORT_START: {
             if (event->source.client != SND_SEQ_CLIENT_SYSTEM ||
@@ -160,6 +159,7 @@ void *midi_thread_func(void *arg)
                 return data;
             }
         } else if (err == -ENOSPC) {
+            midi_queue_request_reset(data->queue);
             fprintf(stderr, "MIDI input overrun. Some events were lost.\n");
         } else if (err != -EINTR) {
             fprintf(stderr, "Error reading MIDI input: %s\n", snd_strerror(err));

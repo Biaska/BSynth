@@ -9,11 +9,14 @@
 #include "midiThread.h"
 #include "sineSynth.h"
 
-// gcc -g -Ileaf/Inc/ -Ileaf/src/ -Ileaf/Externals -IPortAudio -o sineSynthesizer sineSynthesizer.c sineSynth.c midiThread.c -L./leaf/build -lportaudio -lleaf -lm -lpthread -lasound
-
 #define MEM_SIZE 500000
 #define AUDIO_BUFFER_SIZE 128
 #define SAMPLE_RATE 48000
+
+typedef struct {
+    SineSynth *synth;
+    MidiQueue queue;
+} AudioData;
 
 float randomNumber()
 {
@@ -30,7 +33,24 @@ static int audioCallback(const void *inputBuffer,
                          void *userData)
 {
     float *out = (float *)outputBuffer;
-    SineSynth *synth = (SineSynth *)userData;
+    AudioData *data = userData;
+    SineSynth *synth = data->synth;
+    MidiNoteEvent events[MIDI_QUEUE_CAPACITY];
+    int count = midi_queue_read(&data->queue, events);
+    if (count < 0) {
+        // Release stolen notes as well as currently sounding voices.
+        for (int note = 0; note < 128; ++note) {
+            synth_noteOff(synth, note);
+        }
+    }
+
+    for (int i = 0; i < count; ++i) {
+        if (events[i].velocity == 0) {
+            synth_noteOff(synth, events[i].note);
+        } else {
+            synth_noteOn(synth, events[i].note, events[i].velocity);
+        }
+    }
 
     for (unsigned long i = 0; i < framesPerBuffer; i++)
     {
@@ -44,10 +64,6 @@ static int audioCallback(const void *inputBuffer,
         }
 
         *out++ = sample;
-        // if (*out != 0.0f)
-        // {
-        //     printf("out: %f sample %f\n", *out, sample);
-        // }
     }
 
     return paContinue;
@@ -74,8 +90,10 @@ int main(void)
     }
 
     int failed = 1;
+    AudioData audio_data = {.synth = synth};
+    midi_queue_init(&audio_data.queue);
     MidiThreadData midi_data;
-    if (midi_init(&midi_data, synth) < 0) {
+    if (midi_init(&midi_data, &audio_data.queue) < 0) {
         goto free_synth;
     }
 
@@ -85,7 +103,7 @@ int main(void)
 
     PaStream *stream;
     PaError err = Pa_OpenDefaultStream(&stream, 0, 1, paFloat32, SAMPLE_RATE,
-                                       AUDIO_BUFFER_SIZE, audioCallback, synth);
+                                       AUDIO_BUFFER_SIZE, audioCallback, &audio_data);
     if (report_audio_error("Opening audio stream", err)) {
         goto terminate_audio;
     }
